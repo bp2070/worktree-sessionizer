@@ -1,43 +1,84 @@
-function PsmuxSessionizer {
-    # 1. Define where your worktrees / repositories live
-    # Change this path to wherever you keep your main dev directories
-    $SearchPath = "$home/workspace" 
+function WorktreeSessionizer {
+  $requiredCommands = @("git", "psmux", "fzf", "awk", "tr", "pwsh", "nvim", "pi")
 
-    # 2. Get directories and pipe them into fzf
-    $SelectedPath = Get-ChildItem -Path $SearchPath -Directory | 
-                    Select-Object -ExpandProperty FullName | 
-                    fzf --prompt="Select Worktree > " --height=40% --reverse
-
-    # If the user pressed ESC or didn't pick anything, exit cleanly
-    if (-not $SelectedPath) { return }
-
-    # 3. Create a clean session name (replace dots/spaces with hyphens)
-    $SessionName = Split-Path $SelectedPath -Leaf
-    $SessionName = $SessionName -replace '\.', '-' -replace ' ', '-'
-
-    # 4. Check if the psmux session already exists
-    $SessionExists = psmux list-sessions -F "#S" 2>$null | Where-Object { $_ -eq $SessionName }
-
-    if (-not $SessionExists) {
-        # Create a new detached session, explicitly setting the starting directory (-c)
-        psmux new-session -d -s $SessionName -c $SelectedPath
-        psmux split-window -h -t $SessionName -c $SelectedPath
-        psmux split-window -v -t $SessionName -c $SelectedPath
-        psmux send-keys -t "$SessionName:1.1" "nvim" Enter
+  $missing = Test-CommandsExist -Commands $requiredCommands
+  if ($missing) {
+    Write-Warning "Dependency check failed!"
+    foreach ($Cmd in $missing) {
+      Write-Host "  [X] Missing required command: $Cmd" -ForegroundColor Red
     }
+    
+    return 1
+  }
 
-    # 5. Switch or attach to the session
-    if ($env:TMUX) {
-        # If we are already inside a psmux session, switch the client
-        psmux switch-client -t $SessionName
-    } else {
-        # If we are in a vanilla terminal, attach to it
-        psmux attach-session -t $SessionName
-    }
+  $worktrees = git worktree list
+  if($LASTEXITCODE) {
+    return $LASTEXITCODE
+  }
+
+  $selectedEntry = $worktrees | `
+    Where-Object { $_ -match '\[.+\]$' } | `
+    fzf `
+      --delimiter '\s+' --with-nth '-1' `
+      --no-sort `
+      --height 40% `
+      --layout=reverse `
+      --border `
+      --preview 'git log --graph --decorate --color=always -n 2' `
+      --preview-window 'right:70%:wrap' `
+      --prompt 'Select worktree > '
+
+  if (-not $selectedEntry) {
+    return
+  }
+
+  $selectedPath = $selectedEntry | awk '{print $1}'
+  $selectedBranch = $selectedEntry | awk '{print $3}' | tr -d '\[\]'
+
+  psmux has-session -t $selectedBranch
+  $sessionExists = $LASTEXITCODE -eq 0
+
+  # clear session env var - this is necessary to
+  # spawn a new session while already in a session
+  $envPmuxSession = $env:PSMUX_SESSION
+  $env:PSMUX_SESSION = $null
+
+  # if session does not exist create it
+  if(-not $sessionExists) {
+    psmux new -d -s $selectedBranch -c $selectedPath -n "nvim" "pwsh -NoExit -Command nvim"
+    psmux new-window -d -t $selectedBranch -c $selectedPath -n "agent" "pwsh -NoExit -Command pi"
+    psmux split-window -d -h -t "${selectedBranch}:agent.0" -c $selectedPath
+  }
+  
+  # restore session env var
+  $env:PSMUX_SESSION = $envPmuxSession
+
+  if($env:TMUX) {
+    psmux switch-client -t $selectedBranch
+  } else {
+    psmux attach -t $selectedBranch
+  }
 }
 
-function psx {
-  PsmuxSessionizer
+function Test-CommandsExist {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true, Position = 0)]
+        [string[]]$Commands
+    )
+
+    # Filter the list and return ONLY the commands that do not exist
+    $Missing = foreach ($Command in $Commands) {
+        if (-not (Get-Command -Name $Command -ErrorAction SilentlyContinue)) {
+            $Command
+        }
+    }
+
+    return $Missing
 }
 
-Export-ModuleMember -Function psx
+function wts {
+  WorktreeSessionizer
+}
+
+Export-ModuleMember -Function wts
